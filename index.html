@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<script src="coi-serviceworker.min.js"></script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Tut live test</title>
+<style>
+:root { --gold: #f2bd4b; --ink: #fff7e6; --lapis: #14255c; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: var(--ink); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+[hidden] { display: none !important; }
+video, #draw { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100lvh; }
+video { object-fit: cover; }
+#draw { touch-action: none; }
+#side { position: fixed; top: calc(env(safe-area-inset-top, 0px) + 14px); left: 50%; transform: translateX(-50%); font-size: 26px; font-weight: 800; padding: 6px 18px; border-radius: 12px; background: rgba(0,0,0,.55); white-space: nowrap; pointer-events: none; }
+#side.found { background: var(--gold); color: #1b1300; }
+#info { position: fixed; bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); left: 50%; transform: translateX(-50%); font-size: 13px; padding: 4px 12px; border-radius: 9px; background: rgba(0,0,0,.55); white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none; }
+#start { position: fixed; inset: 0; background: var(--lapis); display: flex; flex-direction: column; justify-content: center; gap: 16px; padding: 32px max(28px, env(safe-area-inset-left, 0px)); }
+#start > * { max-width: 440px; width: 100%; margin: 0 auto; }
+h1 { font-size: 34px; line-height: 1.1; }
+#bar { height: 6px; border-radius: 3px; background: rgba(255,255,255,.2); overflow: hidden; }
+#bar i { display: block; height: 100%; width: 0; background: var(--gold); }
+button, label.btn { font-family: inherit; font-size: 18px; font-weight: 700; line-height: 1.2; min-height: 54px; padding: 16px; border: 0; border-radius: 12px; background: var(--gold); color: #1b1300; text-align: center; cursor: pointer; display: block; }
+button:disabled { opacity: .4; }
+button:focus-visible, label.btn:focus-within { outline: 3px solid #fff; outline-offset: 2px; }
+label.btn input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+#note { min-height: 3em; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="draw"></canvas>
+<div id="side" hidden>Looking for Tut</div>
+<div id="info" hidden></div>
+
+<div id="start">
+  <h1>Tut live test</h1>
+  <div id="note">Loading the model…</div>
+  <div id="bar"><i></i></div>
+  <button id="go" disabled>Start camera</button>
+  <label class="btn" id="pick" hidden>Choose tut.onnx<input type="file" id="file"></label>
+</div>
+
+<script src="ort/ort.webgpu.min.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const S = 480, KP = 22;
+const SHOW = 0.5, KEEP = 0.35;         // a new Tut needs 50% confidence; one already on screen stays until 35%
+
+// ---------- the 22 points in 3D (metres, his face looks towards -y, +x is his left) ----------
+const P = [[.014,-.183,.523],[-.127,-.033,.48],[.127,-.033,.48],[-.188,-.05,.269],[.189,-.051,.269],[-.039,-.168,.374],[.039,-.168,.374],[0,-.2,.34],[0,-.182,.276],[0,-.216,.132],[-.084,-.071,.343],[.084,-.071,.343],[-.159,-.04,.222],[.159,-.04,.222],[0,-.145,.007],[0,.182,.261],[0,.235,.072],[-.147,.193,.055],[.147,.193,.056],[-.173,.097,.235],[.173,.097,.235],[0,.06,.528]];
+// which way each point faces, used only to draw hidden points faintly
+const FACING = P.map(p => { const x = p[0], y = p[1] - .01, l = Math.hypot(x, y) || 1; return [x / l, y / l]; });
+
+// Best fit of the 3D points to the 22 points in the picture. Returns the angle we see him from:
+// 0 = his face, 180 = his back, +90 = his left side, -90 = his right side.
+function angleFrom(k) {
+  const M = Array.from({ length: 4 }, () => new Float64Array(6));
+  k.forEach((q, i) => { const a = [...P[i], 1], w = q[2] * q[2]; for (let r = 0; r < 4; r++) { for (let c = 0; c < 4; c++) M[r][c] += w * a[r] * a[c]; M[r][4] += w * a[r] * q[0]; M[r][5] += w * a[r] * q[1]; } });
+  for (let i = 0; i < 4; i++) {
+    let p = i; for (let r = i + 1; r < 4; r++) if (Math.abs(M[r][i]) > Math.abs(M[p][i])) p = r;
+    [M[i], M[p]] = [M[p], M[i]]; if (Math.abs(M[i][i]) < 1e-9) return null;
+    for (let r = 0; r < 4; r++) if (r !== i) { const f = M[r][i] / M[i][i]; for (let c = i; c < 6; c++) M[r][c] -= f * M[i][c]; }
+  }
+  const u = [0, 1, 2].map(i => M[i][4] / M[i][i]), v = [0, 1, 2].map(i => M[i][5] / M[i][i]);
+  const x = -(u[1] * v[2] - u[2] * v[1]), y = -(u[2] * v[0] - u[0] * v[2]);
+  return Math.atan2(x, -y);
+}
+
+// ---------- files: kept on the phone after the first visit ----------
+const got = {};
+function progress() { let a = 0, b = 0; for (const [g, t] of Object.values(got)) { a += g; b += Math.max(g, t); } $('bar').firstElementChild.style.width = (b ? a / b * 100 : 0) + '%'; }
+async function store() { try { return await caches.open('tut-live'); } catch { return null; } }
+async function getFile(url) {
+  const c = await store(), hit = c && await c.match(url);
+  if (hit) {
+    let same = true;
+    try { const h = await fetch(url, { method: 'HEAD', cache: 'no-store' }); const v = h.headers.get('etag') || h.headers.get('last-modified'); same = !h.ok || !v || v === hit.headers.get('x-version'); } catch {}
+    if (same) { const b = new Uint8Array(await hit.arrayBuffer()); got[url] = [b.length, b.length]; progress(); return b; }
+  }
+  const r = await fetch(url, { cache: 'no-cache' }); if (!r.ok) throw Object.assign(new Error(url + ' was not found'), { missing: true });
+  const total = +r.headers.get('content-length') || 0, parts = [], rd = r.body.getReader(); let n = 0; got[url] = [0, total];
+  for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; got[url] = [n, total]; progress(); }
+  const b = new Uint8Array(n); let o = 0; for (const p of parts) { b.set(p, o); o += p.length; }
+  if (c) try { await c.put(url, new Response(b, { headers: { 'x-version': r.headers.get('etag') || r.headers.get('last-modified') || '' } })); } catch {}
+  return b;
+}
+
+// ---------- model ----------
+let session = null, engine = '';
+async function startModel(bytes) {
+  $('note').textContent = 'Starting the model…';
+  ort.env.wasm.wasmPaths = new URL('ort/', location.href).href;
+  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+  if (!ort.env.wasm.wasmBinary) ort.env.wasm.wasmBinary = (await getFile('ort/ort-wasm-simd-threaded.jsep.wasm')).buffer;
+  const run = async s => { const o = await s.run({ [s.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * S * S), [1, 3, S, S]) }); const d = o[s.outputNames[0]].dims; if (d[1] !== 5 + 3 * KP) throw Object.assign(new Error(`This is not the Tut model: its output is [${d.join(', ')}] and should be [1, 71, 4725].`), { wrong: true }); return s; };
+  let s = null;
+  if (navigator.gpu && !/cpu/.test(location.search)) try { s = await run(await ort.InferenceSession.create(bytes, { executionProviders: ['webgpu'] })); engine = 'GPU'; } catch (e) { if (e.wrong) throw e; console.warn('GPU not used:', e); s = null; }
+  if (!s) { s = await run(await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] })); engine = 'CPU'; }
+  session = s; $('bar').hidden = true; $('pick').hidden = true; $('go').disabled = false;
+  $('note').textContent = 'Ready. Point the camera at Tut and walk around him. Tap the screen to hide or show the points.';
+}
+function failed(e) {
+  console.error(e); $('note').textContent = e.missing ? 'tut.onnx is not in this folder. Choose it from your phone, or upload it next to index.html.' : 'The model did not start: ' + e.message;
+  $('pick').hidden = false;
+}
+getFile('tut.onnx').then(startModel).catch(failed);
+$('file').onchange = async e => { const f = e.target.files[0]; if (f) try { await startModel(new Uint8Array(await f.arrayBuffer())); } catch (x) { failed(x); } e.target.value = ''; };
+
+const small = document.createElement('canvas'); small.width = small.height = S;
+const sx = small.getContext('2d', { willReadFrequently: true });
+const input = new Float32Array(3 * S * S);
+// The part of the camera picture that is visible on the full screen, in video pixels
+function visible(v) { const W = innerWidth, H = innerHeight2(), k = Math.max(W / v.videoWidth, H / v.videoHeight), w = W / k, h = H / k; return { x: (v.videoWidth - w) / 2, y: (v.videoHeight - h) / 2, w, h, k }; }
+function innerHeight2() { return $('draw').clientHeight || innerHeight; }
+async function detect(v) {
+  const c = visible(v), r = S / Math.max(c.w, c.h), nw = c.w * r, nh = c.h * r, dx = (S - nw) / 2, dy = (S - nh) / 2, A = S * S;
+  sx.fillStyle = 'rgb(114,114,114)'; sx.fillRect(0, 0, S, S); sx.drawImage(v, c.x, c.y, c.w, c.h, dx, dy, nw, nh);
+  const px = sx.getImageData(0, 0, S, S).data;
+  for (let i = 0, j = 0; i < A; i++, j += 4) { input[i] = px[j] / 255; input[i + A] = px[j + 1] / 255; input[i + 2 * A] = px[j + 2] / 255; }
+  const out = (await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, S, S]) }))[session.outputNames[0]];
+  const d = out.data, N = out.dims[2], q = innerWidth / nw, X = a => (a - dx) * q, Y = a => (a - dy) * q, cand = [];
+  for (let n = 0; n < N; n++) {
+    const s = d[4 * N + n]; if (s < KEEP) continue;
+    const cx = d[n], cy = d[N + n], w = d[2 * N + n] / 2, h = d[3 * N + n] / 2, k = [];
+    for (let j = 0; j < KP; j++) k.push([X(d[(5 + 3 * j) * N + n]), Y(d[(6 + 3 * j) * N + n]), d[(7 + 3 * j) * N + n]]);
+    cand.push({ s, b: [X(cx - w), Y(cy - h), X(cx + w), Y(cy + h)], k });
+  }
+  cand.sort((a, b) => b.s - a.s); const keep = [];
+  for (const p of cand) if (keep.every(o => iou(p.b, o.b) < .5)) keep.push(p);
+  return keep;
+}
+function iou(a, b) { const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]), h = Math.min(a[3], b[3]) - Math.max(a[1], b[1]); if (w <= 0 || h <= 0) return 0; const i = w * h; return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i); }
+
+// ---------- follow each Tut from one result to the next ----------
+let tuts = [];
+function update(dets, t) {
+  const free = new Set(dets), next = [];
+  for (const T of tuts) {
+    let best = null, bi = .15; for (const d of free) { const v = iou(T.b, d.b); if (v > bi) { bi = v; best = d; } }
+    if (!best) { if (t - T.seen < 350) next.push(T); continue; }
+    free.delete(best);
+    const dt = Math.max(1, t - T.t), size = best.b[3] - best.b[1], moved = Math.hypot(mid(best.b)[0] - mid(T.b)[0], mid(best.b)[1] - mid(T.b)[1]) / size;
+    const a = Math.min(1, .4 + moved * 25);       // still: smooth the small shaking; moving: follow at once
+    const mix = (o, n) => o + (n - o) * a, b = T.b.map((o, i) => mix(o, best.b[i])), c0 = mid(T.b), c1 = mid(b);
+    T.vel = [0, 1].map(i => T.vel[i] * .5 + (c1[i] - c0[i]) / dt * .5);
+    T.b = b; T.k = T.k.map((o, i) => o.map((z, j) => mix(z, best.k[i][j]))); T.s = best.s; T.t = T.seen = t; turn(T); next.push(T);
+  }
+  for (const d of free) if (d.s >= SHOW) { const T = { ...d, vel: [0, 0], t, seen: t }; turn(T); next.push(T); }
+  tuts = next.sort((a, b) => area(b.b) - area(a.b));
+}
+const mid = b => [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2], area = b => (b[2] - b[0]) * (b[3] - b[1]);
+function turn(T) {
+  const a = angleFrom(T.k); if (a == null) return; T.a = a; const g = Math.abs(a) * 180 / Math.PI, was = T.side;
+  // a few degrees of extra room before the word changes, so it does not flicker
+  const m = 6, f = 60 + (was === 'FRONT' ? m : -m), k = 120 - (was === 'BACK' ? m : -m);
+  T.side = g < f ? 'FRONT' : g > k ? 'BACK' : a > 0 ? 'LEFT SIDE' : 'RIGHT SIDE';
+}
+
+// ---------- drawing ----------
+const cv = $('draw'), g = cv.getContext('2d'); let points = true;
+function draw() {
+  const D = Math.min(2, devicePixelRatio || 1), W = innerWidth, H = innerHeight2();
+  if (cv.width !== Math.round(W * D) || cv.height !== Math.round(H * D)) { cv.width = Math.round(W * D); cv.height = Math.round(H * D); }
+  g.setTransform(D, 0, 0, D, 0, 0); g.clearRect(0, 0, W, H);
+  const now = performance.now();
+  if (points) tuts.forEach((T, n) => {
+    const dt = Math.min(120, now - T.t), ox = T.vel[0] * dt, oy = T.vel[1] * dt, [x0, y0, x1, y1] = T.b;
+    g.lineWidth = 3; g.strokeStyle = '#f2bd4b'; g.strokeRect(x0 + ox, y0 + oy, x1 - x0, y1 - y0);
+    const r = Math.max(2.5, Math.min(7, (y1 - y0) / 75)), vx = Math.sin(T.a || 0), vy = -Math.cos(T.a || 0);
+    T.k.forEach((q, i) => {
+      if (q[2] < .3) return; const near = FACING[i][0] * vx + FACING[i][1] * vy > -.12 || i === 21;
+      g.beginPath(); g.arc(q[0] + ox, q[1] + oy, near ? r : r * .7, 0, 7);
+      if (near) { g.fillStyle = '#3dff7c'; g.fill(); g.lineWidth = 1; g.strokeStyle = 'rgba(0,0,0,.6)'; g.stroke(); }
+      else { g.lineWidth = 1.5; g.strokeStyle = 'rgba(255,255,255,.65)'; g.stroke(); }
+    });
+    if (tuts.length > 1) { g.font = '700 16px system-ui'; g.fillStyle = '#f2bd4b'; g.fillText(`${T.side} ${Math.round(T.s * 100)}%`, x0 + ox + 4, Math.max(18, y0 + oy - 8)); }
+  });
+  const T = tuts[0], s = $('side'); s.classList.toggle('found', !!T); const w = T ? T.side : 'Looking for Tut'; if (s.textContent !== w) s.textContent = w;
+  if (live) requestAnimationFrame(draw);
+}
+cv.addEventListener('click', () => { points = !points; });
+
+// ---------- camera ----------
+let live = false, stream = null, lock = null;
+async function openCamera() {
+  const size = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, md = navigator.mediaDevices;
+  if (!md?.getUserMedia) throw new Error('This page needs an https address to use the camera.');
+  try { return await md.getUserMedia({ video: { facingMode: { exact: 'environment' }, ...size }, audio: false }); } catch (e) { if (e.name === 'NotAllowedError') throw new Error('The camera was not allowed. Allow it in the browser settings for this page, then try again.'); }
+  return md.getUserMedia({ video: { facingMode: { ideal: 'environment' }, ...size }, audio: false });
+}
+async function begin() {
+  stream = await openCamera(); const v = $('cam'); v.srcObject = stream; await v.play();
+  $('start').hidden = true; $('side').hidden = $('info').hidden = false; tuts = []; live = true; requestAnimationFrame(draw); loop();
+  try { lock = await navigator.wakeLock.request('screen'); } catch {}
+}
+$('go').onclick = async () => {
+  try { const p = document.documentElement.requestFullscreen?.({ navigationUI: 'hide' }); p?.catch(() => {}); } catch {}
+  try { await begin(); } catch (e) { $('note').textContent = e.message; }
+};
+function stop() { live = false; stream?.getTracks().forEach(t => t.stop()); stream = null; }
+document.addEventListener('visibilitychange', () => { if (document.hidden) { if (live) { stop(); stop.back = true; } } else if (stop.back) { stop.back = false; begin().catch(e => { $('start').hidden = false; $('note').textContent = e.message; }); } });
+
+let looping = false;
+async function loop() {
+  if (looping) return; looping = true; const v = $('cam'), T = []; let last = -1, said = 0;
+  while (live) {
+    if (v.readyState < 2 || v.currentTime === last) { await new Promise(r => setTimeout(r, 4)); continue; }
+    last = v.currentTime; const t = performance.now();
+    try { const d = await detect(v); if (live) update(d, t); } catch (e) { console.error(e); $('info').textContent = 'Error: ' + e.message; break; }
+    const n = performance.now(); T.push(n); while (n - T[0] > 2000) T.shift();
+    if (n - said > 300) { said = n; const f = T.length > 1 ? (T.length - 1) / (n - T[0]) * 1000 : 0, a = tuts[0]; $('info').textContent = `${a ? Math.round(a.s * 100) + '% sure · ' + Math.round((a.a || 0) * 180 / Math.PI) + '° · ' : ''}${f.toFixed(0)} checks per second · ${engine}`; }
+    await new Promise(r => setTimeout(r, 0));
+  }
+  looping = false;
+}
+addEventListener('resize', () => { tuts = []; });
+window.__tut = { angleFrom, get tuts() { return tuts; } };
+}
+</script>
+</body>
+</html>
